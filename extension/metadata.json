@@ -1,0 +1,7 @@
+{
+  "name": "Christmas Light Controller",
+  "description": "Control the Christmas spirit level.",
+  "uuid": "christmas-light-controller@joakimrydh.github.io",
+  "settings-schema": "org.gnome.shell.extensions.christmas-light-controller",
+  "shell-version": ["46", "47", "48", "49", "50"]
+}

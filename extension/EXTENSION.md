@@ -16,14 +16,14 @@ dbus-run-session -- gnome-shell --nested --wayland
 Open a terminal in the new session and enable/disable the extension
 
 ```bash
-gnome-extensions enable christmas_light_controller@joakimrydh.github.io
-gnome-extensions disable christmas_light_controller@joakimrydh.github.io
+gnome-extensions enable christmas-light-controller@joakimrydh.github.io
+gnome-extensions disable christmas-light-controller@joakimrydh.github.io
 ```
 
 If there are schema updates, run the command below to re-pack it.
 
 ```bash
-glib-compile-schemas ~/.local/share/gnome-shell/extensions/christmas_light_controller\@joakimrydh.github.io/schemas/
+glib-compile-schemas ~/.local/share/gnome-shell/extensions/christmas-light-controller\@joakimrydh.github.io/schemas/
 ```
 
 ## Build
@@ -34,7 +34,7 @@ When building to deploy, run this command
 gnome-extensions pack \
   --extra-source=prefs.js \
   --extra-source=stylesheet.css \
-  --schema=schemas/org.gnome.shell.extensions.christmas_light_controller.gschema.xml \
+  --schema=schemas/org.gnome.shell.extensions.christmas-light-controller.gschema.xml \
   --force
 ```
 
@@ -43,7 +43,7 @@ gnome-extensions pack \
 Install using
 
 ```bash
-gnome-extensions install --force christmas_light_controller@joakimrydh.github.io.shell-extension.zip
+gnome-extensions install --force christmas-light-controller@joakimrydh.github.io.shell-extension.zip
 ```
 
 _(Might need to log out and back in—or restart your nested Wayland test shell—after installing a newly packaged extension so GNOME Shell loads the updated archive.)_

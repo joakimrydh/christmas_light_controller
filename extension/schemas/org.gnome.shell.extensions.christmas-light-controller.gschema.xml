@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<schemalist>
+  <schema id="org.gnome.shell.extensions.christmas-light-controller" path="/org/gnome/shell/extensions/christmas-light-controller/">
+    <key name="serial-port" type="s">
+      <default>''</default>
+      <summary>Persistent USB Serial Device Path</summary>
+    </key>
+    <key name="slider-value" type="i">
+      <default>1</default>
+      <range min="0" max="16"/>
+      <summary>Last Slider Step (0-16)</summary>
+    </key>
+  </schema>
+</schemalist>

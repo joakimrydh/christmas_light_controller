@@ -1,0 +1,11 @@
+.popup-menu-item .slider {
+    min-width: 180px;
+}
+
+.serial-connected {
+    opacity: 1.0;
+}
+
+.serial-disconnected {
+    opacity: 0.45;
+}
