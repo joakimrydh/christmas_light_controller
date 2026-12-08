@@ -8,22 +8,25 @@ import * as PopupMenu from 'resource:///org/gnome/shell/ui/popupMenu.js';
 import {Slider} from 'resource:///org/gnome/shell/ui/slider.js';
 import {Extension} from 'resource:///org/gnome/shell/extensions/extension.js';
 
-const STEP_CHARS = '0123456789ABCDEFM'; // 17 steps: indices 0 through 16
-const MAX_STEP = STEP_CHARS.length - 1; // 16
+const MAX_VALUE = 100;
 
 export default class PersistentSerialExtension extends Extension {
     enable() {
         this._settings = this.getSettings();
-        this._serialStream = null;
+        this._serialOut = null;
+        this._serialIn = null;
+        this._readCancellable = null;
         this._plugDebounceId = null;
         this._saveDebounceId = null;
         this._devMonitorTimerId = null;
-        this._lastStep = null;
+        this._lastValue = null;
+        this._updatingFromSerial = false;
         this._encoder = new TextEncoder();
+        this._decoder = new TextDecoder();
 
-        // 1. Restore saved slider step (0 to 16)
-        const savedStep = Math.max(0, Math.min(MAX_STEP, this._settings.get_int('slider-value')));
-        this._lastStep = savedStep;
+        // 1. Restore saved slider value (0 to 100)
+        const savedValue = Math.max(0, Math.min(MAX_VALUE, this._settings.get_int('slider-value')));
+        this._lastValue = savedValue;
 
         // 2. Build Top Bar Indicator
         this._indicator = new PanelMenu.Button(0.0, this.metadata.name, false);
@@ -38,8 +41,8 @@ export default class PersistentSerialExtension extends Extension {
         });
 
         this._sliderItem = new PopupMenu.PopupBaseMenuItem({activate: false});
-        this._slider = new Slider(savedStep / MAX_STEP);
-        this._valueLabel = new St.Label({text: STEP_CHARS[savedStep]});
+        this._slider = new Slider(savedValue / MAX_VALUE);
+        this._valueLabel = new St.Label({text: `${savedValue}%`});
 
         this._sliderItem.add_child(this._slider);
         this._sliderItem.add_child(this._valueLabel);
@@ -49,16 +52,19 @@ export default class PersistentSerialExtension extends Extension {
         this._updateConnectionState(false);
 
         this._sliderSignalId = this._slider.connect('notify::value', () => {
-            const step = Math.round(this._slider.value * MAX_STEP);
+            const value = Math.round(this._slider.value * MAX_VALUE);
 
-            if (step === this._lastStep) return;
-            this._lastStep = step;
+            if (value === this._lastValue) return;
+            this._lastValue = value;
 
-            const charToSend = STEP_CHARS[step];
-            this._valueLabel.set_text(charToSend);
+            this._valueLabel.set_text(`${value}%`);
 
-            this._writeSerial(`${charToSend}\n`);
-            this._scheduleSaveSetting(step);
+            // Only transmit to microcontroller if changed by user (not incoming serial)
+            if (!this._updatingFromSerial) {
+                this._writeSerial(`${value}\n`);
+            }
+
+            this._scheduleSaveSetting(value);
         });
 
         this._indicator.menu.addMenuItem(new PopupMenu.PopupSeparatorMenuItem());
@@ -195,11 +201,12 @@ export default class PersistentSerialExtension extends Extension {
     }
 
     _onScroll(event) {
-        if (!this._serialStream) {
+        if (!this._serialOut) {
             return Clutter.EVENT_PROPAGATE;
         }
 
-        const stepSize = 1 / MAX_STEP;
+        const stepPercent = Math.max(1, Math.min(25, this._settings.get_int('scroll-step')));
+        const stepSize = stepPercent / MAX_VALUE;
         const direction = event.get_scroll_direction();
 
         let newValue = this._slider.value;
@@ -216,15 +223,15 @@ export default class PersistentSerialExtension extends Extension {
         }
 
         const clamped = Math.max(0.0, Math.min(1.0, newValue));
-        const snappedStep = Math.round(clamped * MAX_STEP);
-        const normalizedLevel = snappedStep / MAX_STEP;
+        const snappedValue = Math.round(clamped * MAX_VALUE);
+        const normalizedLevel = snappedValue / MAX_VALUE;
 
         this._slider.value = normalizedLevel;
 
         Main.osdWindowManager.show(
             global.display.get_current_monitor(),
             this._icon.gicon,
-            STEP_CHARS[snappedStep],
+            `${snappedValue}%`,
             normalizedLevel
         );
 
@@ -263,21 +270,24 @@ export default class PersistentSerialExtension extends Extension {
                         console.error(`stty failed on ${port}`);
                         return;
                     }
-
-                    this._serialStream = file.append_to(Gio.FileCreateFlags.NONE, null);
+                    // 1. Open persistent output stream for sending
+                    this._serialOut = file.append_to(Gio.FileCreateFlags.NONE, null);
+                    // 2. Open persistent input stream for reading button updates
+                    const rawIn = file.read(null);
+                    this._serialIn = new Gio.DataInputStream({base_stream: rawIn});
+                    this._readCancellable = new Gio.Cancellable();
+                    this._readNextLine();
                     this._updateConnectionState(true);
-
                     if (notifyUser) {
                         Main.notify(this.metadata.name, 'USB serial device connected');
                     }
                     if (syncSavedValue && this._settings) {
-                        const savedStep = Math.max(0, Math.min(MAX_STEP, this._settings.get_int('slider-value')));
-                        this._writeSerial('${STEP_CHARS[savedStep]}\n');
+                        const savedValue = Math.max(0, Math.min(MAX_VALUE, this._settings.get_int('slider-value')));
+                        this._writeSerial('${savedValue}\n');
                     }
                 } catch (e) {
                     console.error('Failed to open serial stream: ${e.message}');
-                    this._serialStream = null;
-                    this._updateConnectionState(false);
+                    this._closeSerialPort(false);
                 }
             });
         } catch (e) {
@@ -285,42 +295,101 @@ export default class PersistentSerialExtension extends Extension {
         }
     }
 
-    _closeSerialPort(notifyUser) {
-        const wasConnected = this._serialStream !== null;
-        if (this._serialStream) {
+    _readNextLine() {
+        if (!this._serialIn || !this._readCancellable) return;
+        this._serialIn.read_line_async(GLib.PRIORITY_DEFAULT, this._readCancellable, (stream, res) => {
             try {
-                this._serialStream.close(null);
-            } catch (e) {
-                // Ignore errors if device was already physically unplugged
+                const [lineBytes] = stream.read_line_finish(res);
+                // null indicates EOF (device disconnected)
+                if (lineBytes === null) {
+                    return;
+                }
+                const line = this._decoder.decode(lineBytes).trim();
+                this._handleIncomingLine(line);
+                // Queue the next async line read
+                this._readNextLine();
+                } catch (e) {
+                    if (!e.matches(Gio.IOErrorEnum, Gio.IOErrorEnum.CANCELLED)) {
+                        console.error('Serial read error: ${e.message}');
+                }
             }
-            this._serialStream = null;
+        });
+    }
+
+    _handleIncomingLine(line) {
+        // Extract an integer 0..100 (handles "75", "75\r", or "LEVEL:75")
+        const match = line.match(/(\d+)/);
+        if (!match) return;
+        const incoming = parseInt(match[1], 10);
+        if (isNaN(incoming) || incoming < 0 || incoming > MAX_VALUE) return;
+
+        // Apply incoming hardware button level without echoing back over serial
+        this._updatingFromSerial = true;
+        try {
+            const normalizedLevel = incoming / MAX_VALUE;
+            this._slider.value = normalizedLevel;
+            // Show OSD feedback when physical buttons change the level
+            if (this._icon) {
+                Main.osdWindowManager.show(
+                    global.display.get_current_monitor(),
+                    this._icon.gicon,
+                    `${incoming}%`,
+                    normalizedLevel
+                );
+            }
+        } finally {
+            this._updatingFromSerial = false;
+        }
+    }
+
+    _closeSerialPort(notifyUser) {
+        const wasConnected = this._serialOut !== null || this._serialIn !== null;
+        if (this._readCancellable) {
+            this._readCancellable.cancel();
+            this._readCancellable = null;
+        }
+        if (this._serialIn) {
+            try {
+                this._serialIn.close(null);
+            } catch (e) {
+                // Ignore errors if already unplugged
+            }
+            this._serialIn = null;
+        }
+        if (this._serialOut) {
+            try {
+                this._serialOut.close(null);
+            } catch (e) {
+                // Ignore errors if already unplugged
+            }
+            this._serialOut = null;
         }
         this._updateConnectionState(false);
         if (wasConnected && notifyUser) {
             Main.notify(this.metadata.name, 'USB serial device disconnected');
         }
     }
-  
+
     _writeSerial(text) {
-        if (!this._serialStream) return;
+        if (!this._serialOut) return;
         try {
             const bytes = this._encoder.encode(text);
-            this._serialStream.write_all(bytes, null);
-            this._serialStream.flush(null);
+            this._serialOut.write_all(bytes, null);
+            this._serialOut.flush(null);
         } catch (e) {
             console.error('Serial write error (device disconnected?): ${e.message}');
             this._closeSerialPort(true);
         }
     }
-  
-    _scheduleSaveSetting(step) {
+
+    _scheduleSaveSetting(value) {
         if (this._saveDebounceId) {
             GLib.Source.remove(this._saveDebounceId);
         }
         this._saveDebounceId = GLib.timeout_add(GLib.PRIORITY_DEFAULT, 250, () => {
             this._saveDebounceId = null;
             if (this._settings) {
-                this._settings.set_int('slider-value', step);
+                this._settings.set_int('slider-value', value);
             }
             return GLib.SOURCE_REMOVE;
         });
