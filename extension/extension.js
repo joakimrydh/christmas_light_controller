@@ -10,18 +10,19 @@ import {Extension} from 'resource:///org/gnome/shell/extensions/extension.js';
 
 const MAX_VALUE = 100;
 
-export default class PersistentSerialExtension extends Extension {
+export default class SafeSerialExtension extends Extension {
     enable() {
         this._settings = this.getSettings();
-        this._serialOut = null;
-        this._serialIn = null;
+        this._isConnected = false;
+        this._readerProc = null;
+        this._readerStream = null;
         this._readCancellable = null;
         this._plugDebounceId = null;
+        this._sendDebounceId = null;
         this._saveDebounceId = null;
         this._devMonitorTimerId = null;
         this._lastValue = null;
         this._updatingFromSerial = false;
-        this._encoder = new TextEncoder();
         this._decoder = new TextDecoder();
 
         // 1. Restore saved slider value (0 to 100)
@@ -48,7 +49,7 @@ export default class PersistentSerialExtension extends Extension {
         this._sliderItem.add_child(this._valueLabel);
         this._indicator.menu.addMenuItem(this._sliderItem);
 
-        // Start locked/dimmed until serial stream opens
+        // Start locked/dimmed until device is detected
         this._updateConnectionState(false);
 
         this._sliderSignalId = this._slider.connect('notify::value', () => {
@@ -61,7 +62,7 @@ export default class PersistentSerialExtension extends Extension {
 
             // Only transmit to microcontroller if changed by user (not incoming serial)
             if (!this._updatingFromSerial) {
-                this._writeSerial(`${value}\n`);
+                this._scheduleSerialSend(value);
             }
 
             this._scheduleSaveSetting(value);
@@ -73,19 +74,19 @@ export default class PersistentSerialExtension extends Extension {
 
         // 3. Reconnect automatically if user changes Serial Port in Preferences
         this._settingsSignalId = this._settings.connect('changed::serial-port', () => {
-            this._closeSerialPort(false);
-            this._openSerialPort(false, true);
+            this._disconnectDevice(false);
+            this._connectDevice(false, true);
         });
 
         // 4. Monitor /dev/serial/by-id for USB hot-plugging
         this._setupMonitors();
 
-        // 5. Open silently on startup if already plugged in
-        this._openSerialPort(false, false);
+        // 5. Connect silently on startup if already plugged in
+        this._connectDevice(false, false);
     }
 
     disable() {
-        this._closeSerialPort(false);
+        this._disconnectDevice(false);
         this._cleanupMonitors();
 
         if (this._indicator && this._scrollSignalId) {
@@ -103,6 +104,10 @@ export default class PersistentSerialExtension extends Extension {
         if (this._plugDebounceId) {
             GLib.Source.remove(this._plugDebounceId);
             this._plugDebounceId = null;
+        }
+        if (this._sendDebounceId) {
+            GLib.Source.remove(this._sendDebounceId);
+            this._sendDebounceId = null;
         }
         if (this._saveDebounceId) {
             GLib.Source.remove(this._saveDebounceId);
@@ -125,6 +130,8 @@ export default class PersistentSerialExtension extends Extension {
     }
 
     _updateConnectionState(connected) {
+        this._isConnected = connected;
+
         if (this._icon) {
             if (connected) {
                 this._icon.remove_style_class_name('serial-disconnected');
@@ -154,9 +161,9 @@ export default class PersistentSerialExtension extends Extension {
                 if (file.get_path() !== targetPort) return;
 
                 if (eventType === Gio.FileMonitorEvent.CREATED) {
-                    this._scheduleOpenPort();
+                    this._scheduleConnect();
                 } else if (eventType === Gio.FileMonitorEvent.DELETED) {
-                    this._closeSerialPort(true);
+                    this._disconnectDevice(true);
                     this._setupMonitors();
                 }
             });
@@ -172,7 +179,7 @@ export default class PersistentSerialExtension extends Extension {
                         this._devMonitorTimerId = null;
                         if (this._settings) {
                             this._setupMonitors();
-                            this._scheduleOpenPort();
+                            this._scheduleConnect();
                         }
                         return GLib.SOURCE_REMOVE;
                     });
@@ -201,7 +208,7 @@ export default class PersistentSerialExtension extends Extension {
     }
 
     _onScroll(event) {
-        if (!this._serialOut) {
+        if (!this._isConnected) {
             return Clutter.EVENT_PROPAGATE;
         }
 
@@ -238,97 +245,135 @@ export default class PersistentSerialExtension extends Extension {
         return Clutter.EVENT_STOP;
     }
 
-    _scheduleOpenPort() {
+    _scheduleConnect() {
         if (this._plugDebounceId) {
             GLib.Source.remove(this._plugDebounceId);
         }
 
         this._plugDebounceId = GLib.timeout_add(GLib.PRIORITY_DEFAULT, 1500, () => {
             this._plugDebounceId = null;
-            this._openSerialPort(true, true);
+            this._connectDevice(true, true);
             return GLib.SOURCE_REMOVE;
         });
     }
 
-    _openSerialPort(syncSavedValue, notifyUser) {
-        this._closeSerialPort(false);
+    _connectDevice(syncSavedValue, notifyUser) {
+        this._disconnectDevice(false);
 
         const port = this._settings.get_string('serial-port');
-        const file = Gio.File.new_for_path(port);
-        if (!port || !file.query_exists(null)) return;
+        if (!port || !Gio.File.new_for_path(port).query_exists(null)) return;
+
+        this._updateConnectionState(true);
+
+        if (notifyUser) {
+            Main.notify(this.metadata.name, 'USB serial device connected');
+        }
+
+        // Start a subprocess reader so GNOME Shell never holds a raw TTY file descriptor
+        this._startReaderSubprocess(port);
+
+        if (syncSavedValue && this._settings) {
+            const savedValue = Math.max(0, Math.min(MAX_VALUE, this._settings.get_int('slider-value')));
+            this._sendSerialOnce(`${savedValue}\n`);
+        }
+    }
+
+    _disconnectDevice(notifyUser) {
+        const wasConnected = this._isConnected;
+        if (this._sendDebounceId) {
+            GLib.Source.remove(this._sendDebounceId);
+            this._sendDebounceId = null;
+        }
+        this._stopReaderSubprocess();
+        this._updateConnectionState(false);
+        if (wasConnected && notifyUser) {
+            Main.notify(this.metadata.name, 'USB serial device disconnected');
+        }
+    }
+
+    _startReaderSubprocess(port) {
+        this._stopReaderSubprocess();
 
         try {
-            const proc = Gio.Subprocess.new(
-                ['stty', '-F', port, '115200', 'raw', '-echo'],
-                Gio.SubprocessFlags.STDERR_PIPE
+            const safePort = port.replace(/'/g, "'\\''");
+            const cmd = `stty -F '${safePort}' 115200 raw -echo && exec cat '${safePort}'`;
+
+            this._readerProc = Gio.Subprocess.new(
+                ['/bin/bash', '-c', cmd],
+                Gio.SubprocessFlags.STDOUT_PIPE | Gio.SubprocessFlags.STDERR_SILENCE
             );
 
-            proc.wait_async(null, (source, res) => {
-                try {
-                    source.wait_finish(res);
-                    if (!source.get_successful()) {
-                        console.error(`stty failed on ${port}`);
-                        return;
-                    }
-                    // 1. Open persistent output stream for sending
-                    this._serialOut = file.append_to(Gio.FileCreateFlags.NONE, null);
-                    // 2. Open persistent input stream for reading button updates
-                    const rawIn = file.read(null);
-                    this._serialIn = new Gio.DataInputStream({base_stream: rawIn});
-                    this._readCancellable = new Gio.Cancellable();
-                    this._readNextLine();
-                    this._updateConnectionState(true);
-                    if (notifyUser) {
-                        Main.notify(this.metadata.name, 'USB serial device connected');
-                    }
-                    if (syncSavedValue && this._settings) {
-                        const savedValue = Math.max(0, Math.min(MAX_VALUE, this._settings.get_int('slider-value')));
-                        this._writeSerial('${savedValue}\n');
-                    }
-                } catch (e) {
-                    console.error('Failed to open serial stream: ${e.message}');
-                    this._closeSerialPort(false);
-                }
-            });
+            const stdoutPipe = this._readerProc.get_stdout_pipe();
+            this._readerStream = new Gio.DataInputStream({base_stream: stdoutPipe});
+            this._readCancellable = new Gio.Cancellable();
+
+            this._readNextLine();
         } catch (e) {
-            console.error('Failed to configure serial port: ${e.message}');
+            console.error(`Failed to start serial reader subprocess: ${e.message}`);
+        }
+    }
+
+    _stopReaderSubprocess() {
+        if (this._readCancellable) {
+            this._readCancellable.cancel();
+            this._readCancellable = null;
+        }
+
+        if (this._readerStream) {
+            try {
+                this._readerStream.close(null);
+            } catch (e) {
+                // Ignore stream close errors
+            }
+            this._readerStream = null;
+        }
+
+        if (this._readerProc) {
+            try {
+                this._readerProc.force_exit();
+            } catch (e) {
+                // Process already exited
+            }
+            this._readerProc = null;
         }
     }
 
     _readNextLine() {
-        if (!this._serialIn || !this._readCancellable) return;
-        this._serialIn.read_line_async(GLib.PRIORITY_DEFAULT, this._readCancellable, (stream, res) => {
+        if (!this._readerStream || !this._readCancellable) return;
+
+        this._readerStream.read_line_async(GLib.PRIORITY_DEFAULT, this._readCancellable, (stream, res) => {
             try {
                 const [lineBytes] = stream.read_line_finish(res);
-                // null indicates EOF (device disconnected)
+
+                // EOF: cat exited cleanly when the USB device was unplugged
                 if (lineBytes === null) {
                     return;
                 }
+
                 const line = this._decoder.decode(lineBytes).trim();
                 this._handleIncomingLine(line);
-                // Queue the next async line read
+
                 this._readNextLine();
-                } catch (e) {
-                    if (!e.matches(Gio.IOErrorEnum, Gio.IOErrorEnum.CANCELLED)) {
-                        console.error('Serial read error: ${e.message}');
+            } catch (e) {
+                if (!e.matches(Gio.IOErrorEnum, Gio.IOErrorEnum.CANCELLED)) {
+                    console.error(`Serial pipe read error: ${e.message}`);
                 }
             }
         });
     }
 
     _handleIncomingLine(line) {
-        // Extract an integer 0..100 (handles "75", "75\r", or "LEVEL:75")
         const match = line.match(/(\d+)/);
         if (!match) return;
+
         const incoming = parseInt(match[1], 10);
         if (isNaN(incoming) || incoming < 0 || incoming > MAX_VALUE) return;
 
-        // Apply incoming hardware button level without echoing back over serial
         this._updatingFromSerial = true;
         try {
             const normalizedLevel = incoming / MAX_VALUE;
             this._slider.value = normalizedLevel;
-            // Show OSD feedback when physical buttons change the level
+
             if (this._icon) {
                 Main.osdWindowManager.show(
                     global.display.get_current_monitor(),
@@ -342,43 +387,42 @@ export default class PersistentSerialExtension extends Extension {
         }
     }
 
-    _closeSerialPort(notifyUser) {
-        const wasConnected = this._serialOut !== null || this._serialIn !== null;
-        if (this._readCancellable) {
-            this._readCancellable.cancel();
-            this._readCancellable = null;
+    _scheduleSerialSend(value) {
+        if (!this._isConnected) return;
+
+        if (this._sendDebounceId) {
+            GLib.Source.remove(this._sendDebounceId);
         }
-        if (this._serialIn) {
-            try {
-                this._serialIn.close(null);
-            } catch (e) {
-                // Ignore errors if already unplugged
-            }
-            this._serialIn = null;
-        }
-        if (this._serialOut) {
-            try {
-                this._serialOut.close(null);
-            } catch (e) {
-                // Ignore errors if already unplugged
-            }
-            this._serialOut = null;
-        }
-        this._updateConnectionState(false);
-        if (wasConnected && notifyUser) {
-            Main.notify(this.metadata.name, 'USB serial device disconnected');
-        }
+
+        // Short 80ms debounce avoids spawning overlapping processes while dragging
+        this._sendDebounceId = GLib.timeout_add(GLib.PRIORITY_DEFAULT, 80, () => {
+            this._sendDebounceId = null;
+            this._sendSerialOnce(`${value}\n`);
+            return GLib.SOURCE_REMOVE;
+        });
     }
 
-    _writeSerial(text) {
-        if (!this._serialOut) return;
+    _sendSerialOnce(text) {
+        if (!this._isConnected || !this._settings) return;
+
+        const port = this._settings.get_string('serial-port');
+        if (!port || !Gio.File.new_for_path(port).query_exists(null)) {
+            this._disconnectDevice(true);
+            return;
+        }
+
+        const safePort = port.replace(/'/g, "'\\''");
+        const safeText = text.replace(/'/g, "'\\''");
+        const cmd = `stty -F '${safePort}' 115200 raw -echo && printf '${safeText}' > '${safePort}'`;
+
         try {
-            const bytes = this._encoder.encode(text);
-            this._serialOut.write_all(bytes, null);
-            this._serialOut.flush(null);
+            const proc = Gio.Subprocess.new(
+                ['/bin/bash', '-c', cmd],
+                Gio.SubprocessFlags.STDERR_PIPE
+            );
+            proc.communicate_utf8_async(null, null, null);
         } catch (e) {
-            console.error('Serial write error (device disconnected?): ${e.message}');
-            this._closeSerialPort(true);
+            console.error(`Serial send error: ${e.message}`);
         }
     }
 
